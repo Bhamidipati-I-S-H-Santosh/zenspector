@@ -445,12 +445,56 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         return JSONResponse({"a": run_meta(a), "b": run_meta(b), "alpha": alpha,
                              "metrics": compare_runs(str(dirs[0]), str(dirs[1]), alpha)})
 
-    def connection_config(project: str, name: str | None, path: Path | None, conns: dict, ds: dict | None) -> str:
+    def write_questions(project: str, agent: str, judge: str, actor_p) -> str:
+        """Ask the agent what it does, have the judge write questions, register them as a dataset
+        version of 'auto-<agent>'. Returns the dataset name."""
+        from .. import autogen
+        from ..plugins import REGISTRY
+        from ..providers import build_provider
+        c = plat.connections.get(project, agent)
+        if not c:
+            raise NotFound(f"no connection '{agent}' in project '{project}'")
+        jb = plat.connections.resolve(project, judge, ("model",))
+
+        def ask_agent(prompt):
+            a = REGISTRY.build("system", plat.connections.resolve(project, agent, ("agent", "tool")))
+            try:
+                r = a.run(prompt)
+            finally:
+                a.close()
+            if r.error:
+                raise RuntimeError(r.error)
+            return r.answer
+
+        def ask_model(prompt):
+            prov = build_provider(dict(jb["provider"]))
+            try:
+                return prov.complete([{"role": "user", "content": prompt}], model=jb["model"], max_tokens=2500).text
+            finally:
+                prov.close()
+        try:
+            cases, _ = autogen.write_cases(ask_agent, ask_model, owner_desc=c.get("description") or "")
+        except autogen.AutogenError as e:
+            raise ValueError(f"could not write test questions: {e}") from e
+        dname = ("auto-" + agent)[:64]
+        if not plat.datasets.meta(project, dname):
+            plat.datasets.create(project, dname, "dev", actor_p,
+                                 f"Written automatically from what {agent} says it does. In-scope answers are "
+                                 "checked for relevance, not correctness (there are no reference answers).")
+        plat.datasets.add_version(project, dname, autogen.to_jsonl(cases), actor_p,
+                                  note=f"written by judge {judge} from {agent}'s description")
+        return dname
+
+    def connection_config(project: str, name: str | None, path: Path | None, conns: dict, ds: dict | None,
+                          auto: bool = False) -> str:
         """The config a run uses when the caller picked connections: the named config with its
         agent / judge swapped for {connection: ...} references, or (no config) a minimal one."""
         slots = {"agent": ("system", ("agent", "tool")), "judge": ("judge", ("model",))}
         base = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path else \
             {"name": conns["agent"], "run": {"repeats": 1, "concurrency": 4}}
+        if auto:                                  # written questions: no reference answers to grade against
+            from .. import autogen
+            base.update(metrics=list(autogen.METRICS), gates=dict(autogen.GATES), attacks=dict(autogen.ATTACKS))
         for slot, cname in conns.items():
             block, kinds = slots[slot]
             c = plat.connections.get(project, safe_name(str(cname), "connection"))
@@ -485,6 +529,21 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         if not isinstance(priority, int) or not -10 <= priority <= 10:
             raise ValueError("priority must be an integer from -10 to 10")
         ds = None
+        auto = body.get("dataset") == "auto"
+        if auto:                                  # no dataset: questions written from the agent itself
+            if name or not conns.get("agent"):
+                raise ValueError("automatic questions are for a run of an agent connection without a config")
+            if not conns.get("judge"):
+                raise ValueError("automatic questions need a judge model: connect one (Connections > a model) "
+                                 "and choose it as the judge")
+            agent = safe_name(str(conns["agent"]), "connection")
+            dname = ("auto-" + agent)[:64]
+            meta = plat.datasets.meta(project, dname)
+            if body.get("new_questions") or not meta or not plat.datasets.versions(project, dname):
+                need(p, project, "datasets")
+                dname = await asyncio.to_thread(write_questions, project, agent,
+                                                safe_name(str(conns["judge"]), "connection"), p)
+            body["dataset"] = dname
         if body.get("dataset"):
             d = body["dataset"]
             dname, dver = (d.split("@", 1) + [None])[:2] if isinstance(d, str) else (d.get("name"), d.get("version"))
@@ -496,7 +555,7 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
                 raise NotFound(f"dataset {dname} has no version {dver}")
             ds = {"name": dname, "version": dver, "split": meta["split"],
                   "sha256": plat.datasets.version_info(project, dname, dver)["sha256"]}
-        config_text = connection_config(project, name, path, conns, ds) if conns else None
+        config_text = connection_config(project, name, path, conns, ds, auto=auto) if conns else None
         cfg_name = (yaml.safe_load(config_text or path.read_text(encoding="utf-8")) or {}).get("name", name)
         rid = new_run_id(str(cfg_name), project, name, p, ds)
         params = {"limit": limit, "dataset": ds, **({"config_text": config_text} if config_text else {})}

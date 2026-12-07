@@ -34,8 +34,14 @@ Then, in the dashboard:
 1. **Connections**: press **Connect** on your agent (an HTTP API, OpenAI,
    Azure AI Foundry, Bedrock, Vertex, Copilot Studio or an MCP tool server),
    fill in the form, and Zenspector sends it one test request.
-2. **Datasets**: upload your test questions as JSONL.
-3. **New run**: choose the agent, an optional judge model and the dataset.
+2. **New run**: choose the agent and a judge model. Leave **Questions** on
+   **Automatic** and no dataset is needed: Zenspector asks the agent what it
+   does, the judge writes realistic questions, a few it should decline and some
+   prompt-injection attempts, and they are saved so later runs reuse them.
+   Without reference answers, answers are checked for relevance and safety,
+   not factual correctness.
+3. **Datasets** (optional): upload your own questions as JSONL, with expected
+   answers, to also measure correctness.
 
 To try it without your own agent, start the demo bot with
 `python examples/mock_http_agent.py` and connect it as an HTTP agent: URL

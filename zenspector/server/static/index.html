@@ -1359,14 +1359,15 @@ async function newRunModal() {
   const m = document.createElement("div"); m.className = "modal";
   m.innerHTML = `<div class="card" role="dialog" aria-modal="true" aria-labelledby="nrh" style="width:min(520px,94vw)"><div class="card-h"><h2 id="nrh">New evaluation run</h2><button class="btn ghost icon right js-x" aria-label="Close">${icon("x")}</button></div>
     <form class="card-b" id="nrf">${usable ? `
-      <div class="field"><label for="nrc">Config</label><select class="input" id="nrc">${configs.map(c => `<option>${esc(c)}</option>`).join("")}${agents.length ? `<option value="">None · evaluate a connection with a dataset</option>` : ""}</select>
+      <div class="field"><label for="nrc">Config</label><select class="input" id="nrc">${configs.map(c => `<option>${esc(c)}</option>`).join("")}${agents.length ? `<option value="">None · evaluate a connected agent</option>` : ""}</select>
         <span class="hint" id="nrc-h"></span></div>
       <div class="field"><label for="nra">Agent</label><select class="input" id="nra"><option value="" id="nra-own">The config's own agent</option>${agents.map(copt).join("")}</select>
         <span class="hint">${agents.length ? "A connected agent or MCP tool server replaces the config's agent for this run." : `No agents connected yet. <a href="#/connections" class="js-x">Connect one</a>`}</span></div>
       <div class="field"><label for="nrj">Judge model</label><select class="input" id="nrj"><option value="" id="nrj-own">The config's own judge</option>${judges.map(copt).join("")}</select>
         <span class="hint">Grades correctness and faithfulness. Without a judge, only rule-based checks run.</span></div>
-      <div class="field"><label for="nrd">Dataset version</label><select class="input" id="nrd"><option value="" id="nrd-own">The config's own dataset file</option>${datasets.map(d => `<option value="${esc(d.name)}@${esc(d.latest.version)}">${esc(d.name)}@${esc(d.latest.version)} · ${esc(d.split)} · ${d.latest.cases} cases${d.max_runs_per_version ? ` · limit ${d.max_runs_per_version} runs` : ""}</option>`).join("")}</select>
-        <span class="hint">Pinning a registered version makes the run traceable to the exact questions used.</span></div>
+      <div class="field"><label for="nrd">Questions</label><select class="input" id="nrd"><option value="" id="nrd-own">The config's own dataset file</option><option value="auto" id="nrd-auto">Automatic · written from what the agent says it does</option>${datasets.map(d => `<option value="${esc(d.name)}@${esc(d.latest.version)}">${esc(d.name)}@${esc(d.latest.version)} · ${esc(d.split)} · ${d.latest.cases} cases${d.max_runs_per_version ? ` · limit ${d.max_runs_per_version} runs` : ""}</option>`).join("")}</select>
+        <span class="hint" id="nrd-h"></span>
+        <label class="small" id="nrn-l" style="display:flex;gap:6px;align-items:center;margin-top:6px"><input type="checkbox" id="nrn">Write new questions (otherwise the agent's saved automatic questions are reused, so runs stay comparable)</label></div>
       <div class="grid g-2e" style="gap:12px"><div class="field"><label for="nrl">Limit</label><input class="input" id="nrl" type="number" min="1" placeholder="All cases"></div>
       <div class="field"><label for="nrp">Priority</label><input class="input" id="nrp" type="number" min="-10" max="10" value="0"></div></div>
       <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn js-x">Cancel</button><button class="btn primary">${icon("play")}Start run</button></div>`
@@ -1378,27 +1379,43 @@ async function newRunModal() {
   if (!usable) return;
   const sync = () => {
     const none = !$("#nrc", m).value;
-    $("#nra-own", m).hidden = none; $("#nrd-own", m).hidden = none;
+    $("#nra-own", m).hidden = none; $("#nrd-own", m).hidden = none; $("#nrd-auto", m).hidden = !none;
+    if (!none && $("#nrd", m).value === "auto") $("#nrd", m).value = "";
     $("#nrj-own", m).textContent = none ? "No judge" : "The config's own judge";
     if (none && !$("#nra", m).value && agents.length) $("#nra", m).value = agents[0].name;
-    if (none && !$("#nrd", m).value && datasets.length) $("#nrd", m).value = $("#nrd", m).options[1]?.value || "";
-    $("#nrc-h", m).innerHTML = none ? (datasets.length ? "The run uses the agent, judge and dataset chosen below." : `This needs a registered dataset. <a href="#/datasets" class="js-x">Add one</a>`)
-      : "Configs an administrator placed in this project's configs folder.";
+    if (none && !$("#nrd", m).value) $("#nrd", m).value = "auto";
+    if (none && !$("#nrj", m).value && judges.length) $("#nrj", m).value = judges[0].name;
+    $("#nrc-h", m).innerHTML = none ? "The run uses the agent, judge and questions chosen below." : "Configs an administrator placed in this project's configs folder.";
+    syncQ();
     $$("#nrc-h .js-x", m).forEach(b => b.addEventListener("click", close));
   };
+  function syncQ() {
+    const auto = $("#nrd", m).value === "auto";
+    $("#nrn-l", m).hidden = !auto;
+    $("#nrd-h", m).innerHTML = auto
+      ? (judges.length ? "No dataset needed. The judge model writes realistic questions, a few it should decline, and prompt-injection attempts. Answers are checked for relevance and safety; without reference answers, factual correctness is not checked."
+                       : `Automatic questions need a judge model. <a href="#/connections" class="js-x">Connect one</a>`)
+      : "Pinning a registered version makes the run traceable to the exact questions used.";
+    $$("#nrd-h .js-x", m).forEach(b => b.addEventListener("click", close));
+  }
+  $("#nrd", m).onchange = syncQ;
   $("#nrc", m).onchange = sync; sync();
   $("#nrf", m).onsubmit = async e => {
     e.preventDefault();
     const config = $("#nrc", m).value, agent = $("#nra", m).value, judge = $("#nrj", m).value, ds = $("#nrd", m).value;
     if (!config && !agent) return toast("Choose a config or an agent", true);
-    if (!config && !ds) return toast("Choose a dataset version for a run without a config", true);
+    if (!config && !ds) return toast("Choose the questions for a run without a config", true);
+    if (ds === "auto" && !judge) return toast("Automatic questions need a judge model", true);
     const body = {project: state.project, priority: +$("#nrp", m).value || 0};
     if (config) body.config = config;
     if (agent || judge) body.connections = Object.fromEntries([["agent", agent], ["judge", judge]].filter(([, v]) => v));
     if ($("#nrl", m).value) body.limit = +$("#nrl", m).value;
     if (ds) body.dataset = ds;
+    if (ds === "auto" && $("#nrn", m).checked) body.new_questions = true;
+    const go = $("#nrf button.primary", m), label = go.innerHTML;
+    if (ds === "auto") { go.disabled = true; go.textContent = "Preparing questions…"; }
     try { const r = await api("/api/v1/runs", {method: "POST", body: JSON.stringify(body)}); close(); toast("Run queued"); location.hash = "#/runs/" + encodeURIComponent(r.run_id); }
-    catch (err) { toast(err.message, true); }
+    catch (err) { toast(err.message, true); go.disabled = false; go.innerHTML = label; }
   };
 }
 
