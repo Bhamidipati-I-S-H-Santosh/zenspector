@@ -1196,10 +1196,18 @@ async function viewCompare(params) {
   const worse = rows.filter(m => m.verdict === "WORSE"), better = rows.filter(m => m.verdict === "better");
   const verdict = m => m.verdict === "better" ? `<span class="badge b-good">${icon("check")}Better</span>` : m.verdict === "WORSE" ? `<span class="badge b-bad">${icon("x")}Worse</span>`
     : m.verdict === "n.s." ? `<span class="badge b-mute" title="Not significant: could be noise">Not significant</span>`
+    : m.verdict === "small" ? `<span class="badge b-mute" title="A consistent change, but smaller than worth acting on (latency: 0.25 s and 10%; tokens and cost: 10%; steps: 0.5)">Too small to matter</span>`
     : `<span class="muted small" title="The paired test only uses cases scored in both runs">${m.verdict === "same" ? "No change on shared cases" : "–"}</span>`;
   const rate = rows.filter(m => RATE.has(m.metric) && m.a != null && m.b != null);
-  $("#cres").innerHTML = `${worse.length ? `<div class="banner bad" style="margin-bottom:16px">${icon("x")}<div><b>Significant regression${worse.length > 1 ? "s" : ""}:</b> ${worse.map(m => esc(lab(m.metric))).join(", ")}</div></div>`
-      : `<div class="banner ${better.length ? "good" : "info"}" style="margin-bottom:16px">${icon(better.length ? "check" : "info")}<div>${better.length ? `<b>Significant improvement:</b> ${better.map(m => esc(lab(m.metric))).join(", ")}. ` : ""}No significant regressions.</div></div>`}
+  const na = c.a?.name, nb = c.b?.name;
+  const names = list => list.map(m => esc(lab(m.metric))).join(", ");
+  // Runs of different setups (config / connection) differ by design: report what differs, but never as a regression.
+  const summary = na && nb && na !== nb
+    ? `<div class="banner info" style="margin-bottom:16px">${icon("info")}<div><b>Different setups:</b> ${esc(na)} vs ${esc(nb)}. ${
+        [worse.length ? `B does worse on ${names(worse)}.` : "", better.length ? `B does better on ${names(better)}.` : ""].filter(Boolean).join(" ")} These differences can come from the setups themselves, so they are not reported as regressions. To judge a change, compare two runs of the same setup.</div></div>`
+    : worse.length ? `<div class="banner bad" style="margin-bottom:16px">${icon("x")}<div><b>Significant regression${worse.length > 1 ? "s" : ""}:</b> ${names(worse)}</div></div>`
+    : `<div class="banner ${better.length ? "good" : "info"}" style="margin-bottom:16px">${icon(better.length ? "check" : "info")}<div>${better.length ? `<b>Significant improvement:</b> ${names(better)}. ` : ""}No significant regressions.</div></div>`;
+  $("#cres").innerHTML = `${summary}
     <div class="card" id="dumb" style="margin-bottom:16px"><div class="card-h"><h2>Rates, baseline vs candidate</h2><div class="right"><button class="btn sm js-toggle"></button></div></div><div class="card-b js-viz"></div></div>
     <div class="card"><div class="table-scroll"><table class="t"><thead><tr><th>Metric</th><th class="r">A</th><th class="r">B</th><th class="r">Change</th><th class="r">Cases better / worse</th><th class="r">p</th><th>Verdict</th></tr></thead><tbody>${
       rows.map(m => `<tr><td>${esc(lab(m.metric))}${LOWER_BETTER.has(m.metric) ? ' <span class="muted">↓</span>' : ""}</td><td class="r num">${fmtMetric(m.metric, m.a)}</td><td class="r num">${fmtMetric(m.metric, m.b)}</td>

@@ -856,9 +856,20 @@ def _load_scores(run_dir: Path) -> list[dict]:
     return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
+# Smallest change in a measured quantity worth calling better or worse: (absolute, relative to A).
+# Both must be reached. A consistent but tiny shift (9 ms -> 13 ms) is real yet irrelevant.
+MIN_CHANGE = {"latency_s": (0.25, 0.10), "total_tokens": (None, 0.10), "cost_usd": (None, 0.10), "steps": (0.5, None)}
+
+
+def _big_enough(metric: str, a: float, d: float) -> bool:
+    absolute, relative = MIN_CHANGE.get(metric, (None, None))
+    return (absolute is None or abs(d) >= absolute) and (relative is None or abs(d) >= relative * abs(a))
+
+
 def compare_runs(a: str, b: str, alpha: float = 0.05) -> list[dict]:
     """Per-metric comparison of run B against baseline A with a paired sign
-    test over the cases both runs share. verdict: better | WORSE | n.s. | same | ?"""
+    test over the cases both runs share. verdict: better | WORSE | n.s. | small | same | ?
+    ('small': significant, but below MIN_CHANGE, so not worth acting on)."""
     from .utils import sign_test_p
     ra = json.loads((Path(a) / "report.json").read_text(encoding="utf-8"))
     rb = json.loads((Path(b) / "report.json").read_text(encoding="utf-8"))
@@ -886,6 +897,8 @@ def compare_runs(a: str, b: str, alpha: float = 0.05) -> list[dict]:
             row.update(wins=wins, losses=losses, n=len(common), p=round(pv, 6))
             if wins == losses == 0:
                 row["verdict"] = "same"
+            elif pv < alpha and known and not _big_enough(m, va, d):
+                row["verdict"] = "small"
             elif pv < alpha and known:
                 row["verdict"] = "better" if wins > losses else "WORSE"
             else:
@@ -907,7 +920,8 @@ def compare(a: str, b: str, alpha: float = 0.05) -> str:
         test = f"{r['wins']}/{r['losses']} of {r['n']}, p={r['p']:.3f}" if r["n"] else "no per-case scores to pair"
         mark = {"same": "", "?": "?"}.get(r["verdict"], r["verdict"])
         lines.append(f"{r['metric']:>22} | {r['a']:>9} | {r['b']:>9} | {r['delta']:+8.4f} | {test} {mark}")
-    lines.append(f"\nbetter/WORSE = paired sign test p < {alpha}; n.s. = the change could be noise.\n"
+    lines.append(f"\nbetter/WORSE = paired sign test p < {alpha}; n.s. = the change could be noise; small = real but "
+                 "below the smallest change worth acting on (latency: 0.25 s and 10%; tokens, cost: 10%; steps: 0.5).\n"
                  "The test uses only cases scored in both runs; the means use every scored case "
                  "in each run, so they can disagree when runs errored on different cases.")
     return "\n".join(lines)

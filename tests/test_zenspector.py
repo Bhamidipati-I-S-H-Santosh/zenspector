@@ -490,3 +490,26 @@ def test_names_from_before_the_rename_keep_working(tmp_path):
     assert _local_db(tmp_path).name == "zenspector.db"           # new install
     (tmp_path / "evalkit.db").write_bytes(b"")
     assert _local_db(tmp_path).name == "evalkit.db"              # existing data is kept
+
+
+def test_compare_ignores_changes_too_small_to_matter(tmp_path):
+    """9 ms -> 13 ms on every case is consistent (p < 0.05) but not a regression; 2 s -> 3 s is."""
+    import json
+
+    def run(name, latencies):
+        d = tmp_path / name
+        d.mkdir()
+        mean = sum(latencies) / len(latencies)
+        (d / "report.json").write_text(json.dumps({"overall": {"latency_s": {"mean": mean}}}))
+        (d / "scores.jsonl").write_text("".join(json.dumps({"case_id": f"c{i}", "scores": {"latency_s": v}}) + "\n"
+                                                for i, v in enumerate(latencies)))
+        return str(d)
+
+    fast, slightly = run("a", [0.009] * 10), run("b", [0.013] * 10)
+    (row,) = runner.compare_runs(fast, slightly)
+    assert row["p"] < 0.05 and row["verdict"] == "small"
+    assert runner.regressions(fast, slightly) == []           # the CI gate does not fail on it
+
+    two, three = run("c", [2.0] * 10), run("d", [3.0] * 10)
+    assert runner.compare_runs(two, three)[0]["verdict"] == "WORSE"
+    assert runner.regressions(two, three)
