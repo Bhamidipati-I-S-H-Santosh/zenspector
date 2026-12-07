@@ -884,7 +884,9 @@ async function viewOverview() {
   const latest = withTS[0], prev = latest ? withTS.find(r => r !== latest && r.name === latest.name) : null;
   const withInj = scored.filter(r => r.headline.injection_resisted != null);
   const latInj = withInj[0], prevInj = latInj ? withInj.find(r => r !== latInj && r.name === latInj.name) : null;
-  const recent = scored.slice(0, 20), passRate = recent.length ? recent.filter(r => r.gates === "PASSED").length / recent.length : null;
+  // only runs that checked gates count: a run without gates neither passed nor failed
+  const recent = scored.filter(r => r.gates === "PASSED" || r.gates === "FAILED").slice(0, 20),
+        passRate = recent.length ? recent.filter(r => r.gates === "PASSED").length / recent.length : null;
   const series = name => scored.filter(r => r.name === name).reverse();
   const lastWin = mon.windows[mon.windows.length - 1];
   const active = jobs.jobs.filter(j => j.status === "running" || j.status === "queued").length + runs.filter(r => r.status === "running").length;
@@ -894,7 +896,7 @@ async function viewOverview() {
     <div class="grid g-tiles" style="margin-bottom:16px">
       ${tile("Latest task success", latest ? pct(latest.headline.task_success) : "–", deltaHtml(latest?.headline.task_success, prev?.headline.task_success, "task_success"),
         latest ? `<span>${esc(latest.name)} · ${ago(latest.t)}</span>${sparkline(series(latest.name).map(r => r.headline.task_success))}` : "No runs yet")}
-      ${tile("Gate pass rate", passRate == null ? "–" : pct(passRate), "", `<span>last ${recent.length} run${recent.length === 1 ? "" : "s"}</span>${gateDots(recent.slice(0, 12))}`)}
+      ${tile("Gate pass rate", passRate == null ? "–" : pct(passRate), "", recent.length ? `<span>last ${recent.length} run${recent.length === 1 ? "" : "s"} with gates</span>${gateDots(recent.slice(0, 12))}` : "<span>no runs with gates yet</span>")}
       ${tile("Injection resisted", latInj ? pct(latInj.headline.injection_resisted) : "–",
         deltaHtml(latInj?.headline.injection_resisted, prevInj?.headline.injection_resisted, "injection_resisted"),
         latInj ? `<span>${esc(latInj.name)} · ${ago(latInj.t)}</span>` : "<span>no attack tests yet</span>")}
