@@ -29,9 +29,11 @@ dataset and no config at all.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -87,6 +89,7 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
     max_upload = int(cfg.get("max_upload_mb", 20)) * 1024 * 1024
     plat = Platform(cfg, local.root, configs_dir, storage_cfg=cfg.get("storage"))
     authn.key_lookup = plat.access.lookup_key
+    authn.accounts = plat.access                 # password sign-in accounts
     plat.access.key_policy = authn.policy
     shared = storage is not local          # results also live in shared storage (several servers)
     from .observability import RateLimiter, RequestContext, new_metrics, platform_gauges
@@ -96,8 +99,8 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
     review_cfg = cfg.get("review") or {}
     public_url = (cfg.get("public_url") or "").rstrip("/")
     session_secret = cfg.get("session_secret") or ""
-    if authn.mode == "oidc" and len(session_secret) < 32:
-        raise ConfigError("session_secret (>= 32 chars, from a secrets manager) is required with OIDC")
+    if authn.mode in ("oidc", "password") and len(session_secret) < 32:
+        raise ConfigError(f"session_secret (>= 32 chars, from a secrets manager) is required with {authn.mode} sign-in")
     session_secret = session_secret or uuid.uuid4().hex * 2
 
     # ---------- helpers ----------
@@ -668,6 +671,11 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         role = plat.access.role_in(p, pid)
         out = {**plat.access.get_project(pid), "role": role, "permissions": sorted(project_perms(role))}
         out["members"] = plat.access.members(pid)
+        if authn.mode == "password":
+            have = plat.access.accounts()
+            for m in out["members"]:
+                m["can_sign_in"] = m["kind"] == "user" and m["principal"].lower() in have
+        out["password_mode"] = authn.mode == "password"
         return JSONResponse(out)
 
     @guarded("admin")
@@ -691,8 +699,20 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         pid = safe_name(request.path_params["project"], "project")
         need(p, pid, "members")
         b = await request.json()
-        return JSONResponse(plat.access.add_member(pid, b.get("kind", "user"), str(b.get("principal", "")),
-                                                   str(b.get("role", "")), p))
+        principal = str(b.get("principal", "")).strip()
+        pw = b.get("password")
+        if pw and authn.mode == "password":         # validate before adding, so a weak password adds nothing
+            if b.get("kind", "user") != "user":
+                raise ValueError("only users have passwords")
+            if "admin" not in p.roles:
+                raise AccessDeniedError("only an administrator can set passwords")
+            from .auth import hash_password
+            hash_password(str(pw), rounds=1)
+            principal = principal.lower()
+        out = plat.access.add_member(pid, b.get("kind", "user"), principal, str(b.get("role", "")), p)
+        if pw and authn.mode == "password":
+            await asyncio.to_thread(plat.access.set_password, principal, str(pw), p)
+        return JSONResponse(out)
 
     @guarded()
     async def remove_member(request, p):
@@ -700,6 +720,11 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         need(p, pid, "members")
         q = request.query_params
         n = plat.access.remove_member(pid, q.get("kind", "user"), q.get("principal", ""), p)
+        if n and q.get("kind", "user") == "user" and authn.mode == "password" and "admin" in p.roles:
+            gone = q.get("principal", "")              # no project left: the sign-in account goes too
+            if not any(m["kind"] == "user" and m["principal"].lower() == gone.lower()
+                       for pr in plat.access.all_projects() for m in plat.access.members(pr["id"])):
+                plat.access.delete_account(gone)
         return JSONResponse({"removed": n})
 
     @guarded()
@@ -1061,12 +1086,40 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         try:
             p = who(request)
         except AccessDeniedError:
-            return JSONResponse({"authenticated": False, "mode": authn.mode}, status_code=401)
+            return JSONResponse({"authenticated": False, "mode": authn.mode, "provider": provider}, status_code=401)
         return JSONResponse({"authenticated": True, "name": p.name, "roles": sorted(p.roles), "via": p.via,
-                             "mode": authn.mode, "groups": sorted(p.groups)[:50],
+                             "mode": authn.mode, "provider": provider, "groups": sorted(p.groups)[:50],
                              "projects": [{"id": x["id"], "name": x["name"], "role": x["role"],
                                            "permissions": x["permissions"], "archived": bool(x["archived"])}
                                           for x in plat.access.projects_for(p)]})
+
+    # which sign-in button the dashboard shows: "google" for Google accounts, else generic single sign-on
+    provider = ("google" if authn.mode == "oidc" and "accounts.google.com" in authn.oidc.issuer
+                else "sso" if authn.mode == "oidc" else "password" if authn.mode == "password" else None)
+
+    async def password_login(request):
+        """Mode password: username + password -> an 8-hour session cookie."""
+        if authn.mode != "password":
+            return JSONResponse({"error": "password sign-in is not enabled"}, status_code=404)
+        client = (request.client.host if request.client else "") or ""
+        try:
+            b = await request.json()
+            user, pw = str(b.get("username") or ""), str(b.get("password") or "")
+        except Exception:
+            return JSONResponse({"error": "send JSON: {username, password}"}, status_code=400)
+        p = await asyncio.to_thread(authn.password_login, user, pw)
+        if p and not p.roles and not plat.access.projects_for(p):
+            p = None                              # an account with no project left: no access
+        if not p:
+            metrics.inc("zenspector_auth_failures_total")
+            limiter.auth_failed(client)
+            audit.emit("auth.login_failed", user=user.strip().lower()[:256])
+            return JSONResponse({"error": "Wrong username or password."}, status_code=401)
+        request.session.clear()
+        request.session.update({"user": p.name, "roles": sorted(p.roles), "via": "password",
+                                "exp": time.time() + 8 * 3600})
+        audit.emit("auth.login", user=p.name, roles=sorted(p.roles))
+        return JSONResponse({"ok": True})
 
     def redirect_uri(request):
         return f"{public_url}/auth/callback" if public_url else str(request.url_for("auth_callback"))
@@ -1080,12 +1133,18 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         if authn.mode != "oidc":
             return RedirectResponse("/")
         q = request.query_params
-        if q.get("error"):
-            return PlainTextResponse(f"login failed: {q.get('error')}", status_code=401)
+        if q.get("error"):                       # e.g. the person pressed Cancel on the provider's page
+            return RedirectResponse("/?signin=cancelled")
         try:
             p = authn.oidc.complete_login(q.get("code", ""), q.get("state", ""), redirect_uri(request), request.session)
         except AccessDeniedError as e:
-            return PlainTextResponse(str(e), status_code=401)
+            logging.getLogger("zenspector.auth").warning("sign-in failed: %s", e)
+            return RedirectResponse("/?signin=failed")
+        # only people given access get in: a global role (e.g. the admin email) or membership of a project
+        if not p.roles and not plat.access.projects_for(p):
+            audit.emit("auth.login_denied", user=p.name)
+            request.session.clear()
+            return RedirectResponse("/?signin=denied")
         request.session.update({"user": p.name, "roles": sorted(p.roles), "groups": sorted(p.groups)[:100],
                                 "exp": time.time() + 8 * 3600})
         audit.emit("auth.login", user=p.name, roles=sorted(p.roles))
@@ -1100,7 +1159,7 @@ def create_app(cfg: dict | None = None, start_workers: bool = True):
         Route("/healthz", healthz), Route("/readyz", readyz),
         Route("/", index), Route("/api/v1/me", me),
         Route("/auth/login", login), Route("/auth/callback", auth_callback, name="auth_callback"),
-        Route("/auth/logout", logout),
+        Route("/auth/logout", logout), Route("/auth/password", password_login, methods=["POST"]),
         Route("/api/v1/runs", list_runs, methods=["GET"]), Route("/api/v1/runs", start_run, methods=["POST"]),
         Route("/api/v1/runs/{run_id}", get_run, methods=["GET"]),
         Route("/api/v1/runs/{run_id}", delete_run, methods=["DELETE"]),

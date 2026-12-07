@@ -21,8 +21,8 @@ Published ports listen on 127.0.0.1 only. The database is not published at all.
 
 ## Signing in
 
-Open http://localhost:8080 and sign in with the value of `ZENSPECTOR_ADMIN_KEY` in
-`deploy/local/.env`. `setup.py` creates that file once with random secrets. It is
+Open http://localhost:8080 and sign in as `admin` with the password
+`ZENSPECTOR_ADMIN_PASSWORD` from `deploy/local/.env`. `setup.py` creates that file once with random secrets. It is
 git-ignored and never copied into an image.
 
 ## What setup.py loads
@@ -99,25 +99,33 @@ permanent address use a named Cloudflare tunnel with your own domain, or a serve
 
 Who can get in:
 
-- **API keys (default).** As admin, open **Project & access > API keys** and
-  create a key per person or per organisation: one project per organisation keeps
-  their data apart. Prefer the viewer role; runner keys can start runs that spend
-  your model quota. Keys can expire and be revoked at any time.
-- **Google sign-in.** Create a Google OAuth client (Web application) whose
-  redirect URI is `<public address>/auth/callback`, publish its consent screen,
-  then add to `deploy/local/.env`:
+- **Username and password (default).** Sign in as `admin` with
+  `ZENSPECTOR_ADMIN_PASSWORD` from `deploy/local/.env` (change it there and
+  restart to pick a new one). To let someone else in, open **Project & access**,
+  add them as a user with a role and a password (8+ characters), and send them
+  the address, username and password. Only people added there can sign in;
+  removing someone from their last project deletes their sign-in. Ten wrong
+  passwords from one address lock it out for 15 minutes.
+- **API keys** are for programs, not people: CI jobs, the agent gateway
+  (`GEMINI_API_KEY` in the agent's `.env`) and the OTel collector send them in a
+  header. Create them in **Project & access > API keys**; they can expire and be
+  revoked.
+- **Google sign-in (optional)** replaces the password form with
+  **Continue with Google**. Create a Google OAuth client (Web application) with
+  redirect URIs `http://localhost:8080/auth/callback` and
+  `<tunnel address>/auth/callback`, then add to `deploy/local/.env`:
 
   ```
   ZENSPECTOR_AUTH_MODE=oidc
-  ZENSPECTOR_PUBLIC_URL=<public address>
   OIDC_CLIENT_ID=...
   OIDC_CLIENT_SECRET=...
-  ZENSPECTOR_ADMIN_EMAIL=<your Google email>
+  ZENSPECTOR_ADMIN_EMAIL=<your Gmail address>
   ```
 
-  and restart: `docker compose -f deploy/local/docker-compose.yml up -d --force-recreate zenspector worker`.
-  Everyone who signs in starts as a viewer; you promote people in Project & access.
-  API keys keep working alongside it.
+  Only the admin email and people added by email in Project & access get in.
+
+After changing `deploy/local/.env`, restart:
+`docker compose -f deploy/local/docker-compose.yml up -d --force-recreate zenspector worker`.
 
 ## Keep these safe
 

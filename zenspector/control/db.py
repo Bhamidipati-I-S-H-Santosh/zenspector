@@ -95,6 +95,11 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             last_test_at {REAL}, last_test_ok INTEGER, last_test_detail TEXT, last_test_ms {REAL},
             PRIMARY KEY (project, name))""",
     ]),
+    (3, "password sign-in accounts", [
+        """CREATE TABLE IF NOT EXISTS accounts (
+            username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, created_by TEXT,
+            created_at {REAL} NOT NULL, updated_at {REAL})""",
+    ]),
 ]
 
 

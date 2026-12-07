@@ -687,12 +687,12 @@ function shell() {
         `<a href="${href}" data-nav="${href}">${icon(ic)}<span>${name}</span>${name === "Jobs" ? '<span class="count" id="jobcount" hidden></span>' : ""}</a>`).join("")).join("")}</nav>
       <div class="me"><div class="avatar">${esc(init)}</div><div style="min-width:0;flex:1"><div class="me-name" title="${esc(me.name)}">${esc(me.name)}</div>
         <div class="me-role">${esc((me.roles || []).join(", ") || "no role")}</div></div>
-        ${me.mode !== "none" ? `<a class="btn ghost icon sm" href="${me.mode === "oidc" ? "/auth/logout" : "#"}" id="signout" title="Sign out">${icon("logout")}</a>` : ""}</div>
+        ${me.mode !== "none" ? `<a class="btn ghost icon sm" href="${me.mode === "oidc" || me.mode === "password" ? "/auth/logout" : "#"}" id="signout" title="Sign out">${icon("logout")}</a>` : ""}</div>
     </aside>
     <div class="main">
       <header class="topbar"><div class="crumbs" id="crumbs"></div>
         <div class="top-actions">
-          <span class="env" title="Authentication mode">${me.mode === "none" ? "Local" : me.mode === "oidc" ? "SSO" : "API key"}</span>
+          <span class="env" title="Authentication mode">${me.mode === "none" ? "Local" : me.mode === "oidc" ? "SSO" : me.mode === "password" ? "Signed in" : "API key"}</span>
           <button class="btn ghost icon" id="refresh" title="Refresh (R)" aria-label="Refresh">${icon("refresh")}</button>
           <button class="btn ghost icon" id="keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">${icon("keyboard")}</button>
           <button class="btn ghost icon" id="theme" title="Toggle theme" aria-label="Toggle theme"></button>
@@ -822,16 +822,38 @@ async function pollJobs() {
 /* ============================================================ login */
 async function renderLogin() {
   clearTimers();
-  let mode = "oidc";
-  try { const r = await fetch("/api/v1/me", {credentials: "same-origin"}); mode = (await r.json()).mode || mode; } catch { /* */ }
+  let mode = "oidc", provider = "sso";
+  try { const j = await (await fetch("/api/v1/me", {credentials: "same-origin"})).json(); mode = j.mode || mode; provider = j.provider || provider; } catch { /* */ }
+  const why = new URLSearchParams(location.search).get("signin");
+  if (why) history.replaceState(null, "", location.pathname + location.hash);      // show the message once
+  const MSG = {denied: "This account has not been given access. Ask the Zenspector administrator to add your email in Project & access.",
+               failed: "Sign-in did not complete. Please try again.", cancelled: "Sign-in was cancelled."};
+  const G = `<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>`;
   $("#root").innerHTML = `<div class="login"><div class="card">
     <span class="brand-mark" style="width:44px;border-radius:11px"><svg width="44" height="44" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="zs-g2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1f3a8a"/><stop offset="1" stop-color="#0b1838"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#zs-g2)"/><path d="M16 5.2l9.3 5.4v10.8L16 26.8l-9.3-5.4V10.6z" fill="#fff" fill-opacity=".1" stroke="#fff" stroke-opacity=".45" stroke-width="1.2" stroke-linejoin="round"/><path d="M11.4 16.4l3.3 3.3 6.1-6.6" fill="none" stroke="#f2c14e" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-    <h1>Sign in to Zenspector</h1><p class="muted" style="margin:0 0 20px">Evaluation results are restricted to your organization.</p>
-    ${mode === "oidc" ? `<a class="btn primary" style="width:100%;justify-content:center;height:40px" href="/auth/login">${icon("lock")}Continue with single sign-on</a>`
+    <h1>Sign in to Zenspector</h1><p class="muted" style="margin:0 0 20px">Evaluation results are restricted to people given access.</p>
+    ${why && MSG[why] ? `<div class="banner ${why === "denied" ? "bad" : "warn"}" style="margin:0 0 16px" role="alert">${icon("alert")}<div>${MSG[why]}</div></div>` : ""}
+    ${mode === "password" ? `<form id="pwform"><div class="field"><label for="pu">Username</label><input class="input" id="pu" autocomplete="username" required autofocus></div>
+         <div class="field"><label for="pp">Password</label><input class="input" id="pp" type="password" autocomplete="current-password" required></div>
+         <button class="btn primary" style="width:100%;justify-content:center;height:40px">Sign in</button><p class="small" id="perr" role="alert" style="color:var(--crit-ink);min-height:1.2em;margin:10px 0 0"></p></form>`
+    : mode === "oidc" ? (provider === "google"
+      ? `<a class="btn" style="width:100%;justify-content:center;height:42px;gap:10px;font-weight:600" href="/auth/login">${G}Continue with Google</a>`
+      : `<a class="btn primary" style="width:100%;justify-content:center;height:40px" href="/auth/login">${icon("lock")}Continue with single sign-on</a>`)
       : `<form id="keyform"><div class="field"><label for="key">API key</label><input class="input" id="key" type="password" autocomplete="off" required>
          <span class="hint">Issued by your Zenspector administrator. Kept for this browser tab only.</span></div>
          <button class="btn primary" style="width:100%;justify-content:center;height:40px">Sign in</button><p class="small" id="kerr" style="color:var(--crit-ink)"></p></form>`}
   </div></div>`;
+  const pf = $("#pwform");
+  if (pf) pf.onsubmit = async e => {
+    e.preventDefault(); const btn = $("button", pf); btn.disabled = true; $("#perr").textContent = "";
+    try {
+      const r = await fetch("/auth/password", {method: "POST", credentials: "same-origin", headers: {"content-type": "application/json"},
+                                               body: JSON.stringify({username: $("#pu").value, password: $("#pp").value})});
+      if (!r.ok) { $("#perr").textContent = r.status === 429 ? "Too many attempts. Try again in a few minutes." : ((await r.json().catch(() => ({}))).error || "Sign-in failed."); return; }
+      state.me = await api("/api/v1/me"); pickProject(); shell(); route();
+    } catch { $("#perr").textContent = "Sign-in failed. Check your connection and try again."; }
+    finally { btn.disabled = false; }
+  };
   const f = $("#keyform");
   if (f) f.onsubmit = async e => {
     e.preventDefault(); state.apiKey = $("#key").value.trim();
@@ -1511,13 +1533,15 @@ async function viewProject() {
     <div class="actions">${can("admin") ? `<button class="btn" id="newproj">${icon("users")}New project</button>` : ""}</div></div>
     <div class="grid g-2e" style="margin-bottom:16px">
       <div class="card"><div class="card-h"><h2>Members</h2><span class="sub">users and identity-provider groups</span></div>
-        <div class="table-scroll"><table class="t"><thead><tr><th>Member</th><th>Type</th><th>Role</th><th>Added</th><th></th></tr></thead><tbody>${pr.members.map(m => `<tr><td>${esc(m.principal)}</td><td><span class="chip">${esc(m.kind)}</span></td><td>${esc(m.role)}</td><td class="small">${esc(m.added_by || "")}<div class="muted">${esc(ago(new Date(m.added_at * 1000)))}</div></td>
+        <div class="table-scroll"><table class="t"><thead><tr><th>Member</th><th>Type</th><th>Role</th><th>Added</th><th></th></tr></thead><tbody>${pr.members.map(m => `<tr><td>${esc(m.principal)}${m.can_sign_in ? ' <span class="chip" title="Has a password and can sign in">can sign in</span>' : ""}</td><td><span class="chip">${esc(m.kind)}</span></td><td>${esc(m.role)}</td><td class="small">${esc(m.added_by || "")}<div class="muted">${esc(ago(new Date(m.added_at * 1000)))}</div></td>
           <td>${pcan("members") ? `<button class="btn sm js-rm" data-k="${esc(m.kind)}" data-p="${esc(m.principal)}">Remove</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">${state.project === "default" ? "Platform roles (viewer, runner, admin) apply to this project." : "No members yet."}</td></tr>`}</tbody></table></div>
         ${pcan("members") ? `<form class="card-b" id="mf" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;border-top:1px solid var(--line)">
           <div class="field" style="margin:0"><label for="mk">Type</label><select class="input" id="mk"><option value="user">User</option><option value="group">IdP group</option></select></div>
           <div class="field" style="margin:0;flex:1;min-width:160px"><label for="mp">Name</label><input class="input" id="mp" required placeholder="jane@corp.com or hr-eval-team"></div>
           <div class="field" style="margin:0"><label for="mr">Role</label><select class="input" id="mr">${roles.map(r => `<option>${r}</option>`).join("")}</select></div>
-          <button class="btn primary">Add / change</button></form>` : ""}</div>
+          ${pr.password_mode && can("admin") ? `<div class="field" style="margin:0;min-width:160px"><label for="mpw">Password</label><input class="input" id="mpw" type="password" autocomplete="new-password" minlength="8" placeholder="new user: required"></div>` : ""}
+          <button class="btn primary">Add / change</button></form>
+          ${pr.password_mode && can("admin") ? `<p class="small muted" style="margin:0 16px 14px">A new user needs a password (8+ characters) to sign in. Leave it blank to change only the role; fill it in to reset their password.</p>` : ""}` : ""}</div>
       <div class="card"><div class="card-h"><h2>Roles</h2></div><div class="card-b"><table class="t"><tbody>${roles.map(r => `<tr><td><b>${r}</b></td><td class="small">${esc(RD[r])}</td></tr>`).join("")}</tbody></table>
         <p class="small muted" style="margin:10px 0 0">Platform administrators own every project. Each change here is written to the audit log.</p></div></div></div>
     ${keys ? `<div class="card"><div class="card-h"><h2>Project API keys</h2><span class="sub">for CI pipelines; valid in this project only</span></div>
@@ -1531,7 +1555,7 @@ async function viewProject() {
         <div class="field" style="margin:0"><label for="ke">Expires in (days)</label><input class="input" id="ke" type="number" min="1" value="90"></div>
         <button class="btn primary">${icon("key")}Create key</button></form><div id="newkey"></div></div>` : ""}`;
   $$(".js-rm").forEach(b => b.onclick = async () => { if (!confirm(`Remove ${b.dataset.p}?`)) return; try { await api(`/api/v1/projects/${P}/members?kind=${b.dataset.k}&principal=${encodeURIComponent(b.dataset.p)}`, {method: "DELETE"}); toast("Removed"); viewProject(); } catch (e) { toast(e.message, true); } });
-  $("#mf")?.addEventListener("submit", async e => { e.preventDefault(); try { await api(`/api/v1/projects/${P}/members`, {method: "PUT", body: JSON.stringify({kind: $("#mk").value, principal: $("#mp").value.trim(), role: $("#mr").value})}); toast("Saved"); viewProject(); } catch (err) { toast(err.message, true); } });
+  $("#mf")?.addEventListener("submit", async e => { e.preventDefault(); try { await api(`/api/v1/projects/${P}/members`, {method: "PUT", body: JSON.stringify({kind: $("#mk").value, principal: $("#mp").value.trim(), role: $("#mr").value, ...($("#mpw")?.value ? {password: $("#mpw").value} : {})})}); toast("Saved"); viewProject(); } catch (err) { toast(err.message, true); } });
   $$(".js-rev").forEach(b => b.onclick = async () => { if (!confirm("Revoke this key? Pipelines using it will stop working.")) return; try { await api(`/api/v1/projects/${P}/keys/${b.dataset.id}`, {method: "DELETE"}); toast("Revoked"); viewProject(); } catch (e) { toast(e.message, true); } });
   $("#kf")?.addEventListener("submit", async e => {
     e.preventDefault();

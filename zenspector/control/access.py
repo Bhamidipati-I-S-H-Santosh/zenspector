@@ -187,6 +187,42 @@ class Access:
         return self.db.query("SELECT kind, principal, role, added_by, added_at FROM members WHERE project = %s "
                              "ORDER BY kind, principal", (project,))
 
+    # ----- password sign-in accounts (auth mode "password") -----
+    def set_password(self, username: str, password: str, actor) -> None:
+        """Create the sign-in account or change its password. Platform admins only."""
+        from ..server.auth import hash_password
+        if "admin" not in getattr(actor, "roles", set()):
+            raise AccessDeniedError("only an administrator can set passwords")
+        username = (username or "").strip().lower()
+        if not username or len(username) > 256:
+            raise ValueError("username required")
+        h, now = hash_password(password), time.time()
+        if self.db.one("SELECT username FROM accounts WHERE username = %s", (username,)):
+            self.db.execute("UPDATE accounts SET password_hash = %s, updated_at = %s WHERE username = %s",
+                            (h, now, username))
+            audit.emit("account.password_changed", member=username)
+        else:
+            self.db.execute("INSERT INTO accounts (username, password_hash, created_by, created_at, updated_at) "
+                            "VALUES (%s, %s, %s, %s, %s)", (username, h, actor.name, now, now))
+            audit.emit("account.created", member=username)
+
+    def check_password(self, username: str, password: str) -> bool:
+        from ..server.auth import verify_password
+        row = self.db.one("SELECT password_hash FROM accounts WHERE username = %s", ((username or "").strip().lower(),))
+        return verify_password(password, row["password_hash"] if row else None)
+
+    def has_account(self, username: str) -> bool:
+        return bool(self.db.one("SELECT username FROM accounts WHERE username = %s", ((username or "").lower(),)))
+
+    def delete_account(self, username: str) -> int:
+        n = self.db.execute("DELETE FROM accounts WHERE username = %s", ((username or "").lower(),))
+        if n:
+            audit.emit("account.deleted", member=username)
+        return n
+
+    def accounts(self) -> set[str]:
+        return {r["username"] for r in self.db.query("SELECT username FROM accounts")}
+
     # ----- project API keys -----
     def create_key(self, project: str, name: str, role: str, actor, expires_days: float | None = None) -> dict:
         if role not in ROLES or role == "owner":

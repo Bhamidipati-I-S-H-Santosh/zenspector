@@ -2,7 +2,10 @@
 
 server config:
   auth:
-    mode: oidc                    # oidc | api_key | none (none: development only, binds localhost)
+    mode: oidc                    # oidc | password | api_key | none (none: development only, binds localhost)
+    admin:                        # mode password: the built-in administrator account
+      username: admin
+      password: ${ZENSPECTOR_ADMIN_PASSWORD}                     # other people: added with a password in Project & access
     oidc:
       issuer: https://login.microsoftonline.com/<tenant>/v2.0    # or Okta / Google / Keycloak / Auth0
       audience: api://zenspector                                    # expected 'aud' of API bearer tokens
@@ -211,6 +214,39 @@ def _day(ts: float | None) -> str | None:
     return None if ts is None else datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
 
 
+PBKDF2_ROUNDS = 600_000          # OWASP 2023 guidance for PBKDF2-HMAC-SHA256
+_DUMMY_HASH = None
+
+
+def hash_password(password: str, rounds: int | None = None) -> str:
+    """'pbkdf2_sha256$<rounds>$<salt>$<hash>' (salted, slow: safe to store)."""
+    if len(password or "") < 8:
+        raise ValueError("passwords must be at least 8 characters")
+    if len(password) > 1024:
+        raise ValueError("password too long")
+    rounds = rounds or PBKDF2_ROUNDS
+    salt = pysecrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
+    b64 = lambda b: base64.b64encode(b).decode()
+    return f"pbkdf2_sha256${rounds}${b64(salt)}${b64(dk)}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    """Constant work whether or not the account exists, so timing does not reveal usernames."""
+    global _DUMMY_HASH
+    if not stored:
+        _DUMMY_HASH = _DUMMY_HASH or hash_password("not-a-real-password")
+        stored, ok = _DUMMY_HASH, False
+    else:
+        ok = True
+    try:
+        algo, rounds, salt, want = stored.split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", (password or "")[:1024].encode(), base64.b64decode(salt), int(rounds))
+        return ok and algo == "pbkdf2_sha256" and hmac.compare_digest(dk, base64.b64decode(want))
+    except (ValueError, TypeError):
+        return False
+
+
 def new_api_key() -> tuple[str, str]:
     """(key, 'sha256:<hex>') for server.yaml."""
     k = "ek_" + pysecrets.token_urlsafe(32)
@@ -236,13 +272,20 @@ class KeyPolicy:
 
 class Authenticator:
     key_lookup = None      # set by the server: project API keys stored in the database
+    accounts = None        # set by the server: password accounts (zenspector.control.access.Access)
 
     def __init__(self, cfg: dict | None):
         from ..secrets import resolve_config, resolve_value
         cfg = resolve_config(cfg or {"mode": "none"})
         self.mode = cfg.get("mode", "none")
-        if self.mode not in ("none", "api_key", "oidc"):
-            raise ConfigError("auth.mode must be oidc, api_key or none")
+        if self.mode not in ("none", "api_key", "oidc", "password"):
+            raise ConfigError("auth.mode must be oidc, password, api_key or none")
+        adm = cfg.get("admin") or {}
+        self.admin_user = str(adm.get("username") or "admin").strip().lower()
+        self._admin_pw = str(adm.get("password") or "")
+        if self.mode == "password" and len(self._admin_pw) < 12:
+            raise ConfigError("auth.admin.password (at least 12 characters, e.g. ZENSPECTOR_ADMIN_PASSWORD) "
+                              "is required with password sign-in")
         self.oidc = OidcVerifier(**cfg["oidc"]) if self.mode == "oidc" else None
         if self.mode == "oidc" and not cfg.get("oidc", {}).get("issuer"):
             raise ConfigError("auth.oidc.issuer is required")
@@ -286,6 +329,18 @@ class Authenticator:
     def expiring_soon(self) -> list[dict]:
         return [k for k in self.key_report() if k["status"] == "expiring soon"]
 
+    def password_login(self, username: str, password: str) -> Principal | None:
+        """Mode password: the built-in admin (from server config) or an account added by an admin."""
+        username = (username or "").strip().lower()
+        if self._admin_pw and username == self.admin_user:
+            a = hashlib.sha256((password or "").encode()).digest()
+            if hmac.compare_digest(a, hashlib.sha256(self._admin_pw.encode()).digest()):
+                return Principal(username, {"admin"}, "password")
+            return None
+        if self.accounts is not None and self.accounts.check_password(username, password):
+            return Principal(username, set(), "password")
+        return None
+
     def _static(self, key: str):
         p = self.api_keys.get(hashlib.sha256(key.encode()).hexdigest())
         if p and p.expires_at is not None and p.expires_at < time.time():
@@ -315,6 +370,11 @@ class Authenticator:
                 return p
             return self.oidc.principal(self.oidc.verify(token), via="oidc-bearer")
         if session and session.get("user") and session.get("exp", 0) > time.time():
+            if session.get("via") == "password":
+                user = session["user"]          # an account deleted since sign-in stops working at once
+                if self.mode != "password" or (user != self.admin_user and not (self.accounts and self.accounts.has_account(user))):
+                    raise AccessDeniedError("authentication required", status=401)
+                return Principal(user, set(session.get("roles", [])), "password")
             return Principal(session["user"], set(session.get("roles", [])), "oidc-session",
                              groups=set(session.get("groups", [])))
         raise AccessDeniedError("authentication required", status=401)

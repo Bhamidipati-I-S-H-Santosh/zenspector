@@ -271,6 +271,117 @@ def test_oidc_login_flow_checks_state_and_nonce(idp):
     assert p.name == "jane@corp.example" and p.roles == {"runner"}
 
 
+def test_google_sign_in_admits_only_people_given_access(idp, tmp_path, monkeypatch):
+    """Google mode: the page offers Google only; the admin email and project members get in, anyone else is refused."""
+    from urllib.parse import parse_qs, urlparse
+    import requests
+    from zenspector.server.auth import Principal
+    token, jwks = idp
+    app = create_app({"storage": {"type": "local", "root": str(tmp_path / "r")}, "configs_dir": str(tmp_path),
+                      "session_secret": "x" * 40,
+                      "auth": {"mode": "oidc", "oidc": {
+                          "issuer": "https://idp.example", "client_id": "cid", "user_roles": {"owner@gmail.com": "admin"},
+                          "jwks": jwks, "discovery": {"authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+                                                      "token_endpoint": "https://idp.example/token", "jwks_uri": "x"}},
+                               "api_keys": {"gateway-key-0123456789": {"name": "gateway", "roles": ["ingest"]}}}})
+    plat = app.state.platform
+    plat.access.add_member(plat.access.default, "user", "member@gmail.com", "viewer", Principal("root", {"admin"}))
+
+    def sign_in(email):
+        c = TestClient(app)
+        q = parse_qs(urlparse(c.get("/auth/login", follow_redirects=False).headers["location"]).query)
+        idt = token(aud="cid", email=email, email_verified=True, preferred_username=None, roles=None, nonce=q["nonce"][0])
+        monkeypatch.setattr(requests, "post", lambda *a, **k: type("R", (), {"status_code": 200, "json": lambda self: {"id_token": idt}})())
+        r = c.get(f"/auth/callback?code=c&state={q['state'][0]}", follow_redirects=False)
+        return r.headers["location"], c.get("/api/v1/me")
+
+    loc, me = sign_in("owner@gmail.com")
+    assert loc == "/" and me.status_code == 200 and me.json()["roles"] == ["admin"]
+    loc, me = sign_in("member@gmail.com")
+    assert loc == "/" and me.status_code == 200 and me.json()["projects"][0]["role"] == "viewer"
+    loc, me = sign_in("stranger@gmail.com")
+    assert loc == "/?signin=denied" and me.status_code == 401
+    assert TestClient(app).get("/auth/callback?error=access_denied", follow_redirects=False).headers["location"] == "/?signin=cancelled"
+    # programs keep using API keys in a header
+    assert TestClient(app).get("/api/v1/me", headers={"x-api-key": "gateway-key-0123456789"}).json()["name"] == "gateway"
+
+
+def test_sign_in_page_names_google(tmp_path):
+    cfg = {"storage": {"type": "local", "root": str(tmp_path / "r")}, "configs_dir": str(tmp_path), "session_secret": "x" * 40,
+           "auth": {"mode": "oidc", "oidc": {"issuer": "https://accounts.google.com", "client_id": "cid", "jwks": {"keys": []},
+                                             "discovery": {"jwks_uri": "x"}}}}
+    me = TestClient(create_app(cfg)).get("/api/v1/me")
+    assert me.status_code == 401 and me.json() == {"authenticated": False, "mode": "oidc", "provider": "google"}
+
+
+def _pw_app(tmp_path, monkeypatch):
+    from zenspector.server import auth
+    monkeypatch.setattr(auth, "PBKDF2_ROUNDS", 1000)          # keep the test fast  gitleaks:allow (a constant name)
+    return create_app({"storage": {"type": "local", "root": str(tmp_path / "r")}, "configs_dir": str(tmp_path),
+                       "session_secret": "x" * 40,
+                       "auth": {"mode": "password", "admin": {"username": "admin", "password": "admin-pass-0123456"},
+                                "api_keys": {"gateway-key-0123456789": {"name": "gateway", "roles": ["ingest"]}}}})
+
+
+def test_password_sign_in(tmp_path, monkeypatch):
+    """Basic login: the admin from config, people an admin adds with a password; nobody else; keys for programs."""
+    app = _pw_app(tmp_path, monkeypatch)
+    login = lambda c, u, pw: c.post("/auth/password", json={"username": u, "password": pw})
+    anon = TestClient(app).get("/api/v1/me")
+    assert anon.status_code == 401 and anon.json()["mode"] == "password" and anon.json()["provider"] == "password"
+
+    admin = TestClient(app)
+    assert login(admin, "admin", "wrong").status_code == 401
+    assert login(admin, "Admin", "admin-pass-0123456").status_code == 200
+    assert admin.get("/api/v1/me").json()["roles"] == ["admin"]
+
+    # an admin adds a person with a password; a weak password adds nothing
+    assert admin.put("/api/v1/projects/default/members", json={"principal": "jane", "role": "viewer", "password": "short"}).status_code == 400
+    assert not [m for m in admin.get("/api/v1/projects/default").json()["members"] if m["principal"] == "jane"]
+    assert admin.put("/api/v1/projects/default/members", json={"principal": "Jane", "role": "viewer", "password": "jane-pass-123"}).status_code == 200
+    pr = admin.get("/api/v1/projects/default").json()
+    assert pr["password_mode"] and [m for m in pr["members"] if m["principal"] == "jane"][0]["can_sign_in"]
+
+    jane = TestClient(app)
+    assert login(jane, "jane", "jane-pass-123").status_code == 200
+    me = jane.get("/api/v1/me").json()
+    assert me["name"] == "jane" and me["roles"] == [] and me["projects"][0]["role"] == "viewer"
+    assert jane.get("/api/v1/runs").status_code == 200
+    assert jane.put("/api/v1/projects/default/members", json={"principal": "eve", "role": "viewer", "password": "eve-pass-1234"}).status_code == 403
+    assert login(TestClient(app), "nobody", "jane-pass-123").status_code == 401
+
+    # removing her from the last project deletes the account and ends her session at once
+    assert admin.delete("/api/v1/projects/default/members?kind=user&principal=jane").json()["removed"] == 1
+    assert jane.get("/api/v1/me").status_code == 401
+    assert login(TestClient(app), "jane", "jane-pass-123").status_code == 401
+
+    # programs keep using API keys; signing out ends the session
+    assert TestClient(app).get("/api/v1/me", headers={"x-api-key": "gateway-key-0123456789"}).json()["name"] == "gateway"
+    admin.get("/auth/logout")
+    assert admin.get("/api/v1/me").status_code == 401
+
+
+def test_password_sign_in_locks_out_guessing(tmp_path, monkeypatch):
+    c = TestClient(_pw_app(tmp_path, monkeypatch))
+    codes = [c.post("/auth/password", json={"username": "admin", "password": f"guess-{i}"}).status_code for i in range(11)]
+    assert codes[:10] == [401] * 10 and codes[10] == 429
+    assert c.post("/auth/password", json={"username": "admin", "password": "admin-pass-0123456"}).status_code == 429
+
+
+def test_password_mode_needs_a_strong_admin_password(tmp_path):
+    with pytest.raises(ConfigError, match="admin.password"):
+        create_app({"storage": {"type": "local", "root": str(tmp_path)}, "session_secret": "x" * 40,
+                    "auth": {"mode": "password", "admin": {"password": "short"}}})
+
+
+def test_password_hashes_are_salted_and_verified():
+    from zenspector.server.auth import hash_password, verify_password
+    a, b = hash_password("correct horse", rounds=1000), hash_password("correct horse", rounds=1000)
+    assert a != b and a.startswith("pbkdf2_sha256$1000$")
+    assert verify_password("correct horse", a) and not verify_password("wrong horse", a)
+    assert not verify_password("correct horse", None) and not verify_password("x", "garbage")
+
+
 def test_oidc_requires_session_secret_and_none_mode_is_local_only(tmp_path):
     with pytest.raises(ConfigError, match="session_secret"):
         create_app({"auth": {"mode": "oidc", "oidc": {"issuer": "https://idp.example", "jwks": {"keys": []}}},

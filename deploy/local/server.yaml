@@ -1,6 +1,8 @@
 # zenspector server for the local Docker deployment (deploy/local/docker-compose.yml).
-# Sign-in: API keys by default. With ZENSPECTOR_AUTH_MODE=oidc in deploy/local/.env, people sign
-# in with Google (or another OIDC provider); API keys keep working alongside it.
+# Sign-in: username and password. The admin account is "admin" (ZENSPECTOR_ADMIN_USER) with
+# ZENSPECTOR_ADMIN_PASSWORD from deploy/local/.env; other people are added with a password in
+# Project & access. API keys are for programs only (CI, the agent gateway, the OTel collector).
+# Optional: ZENSPECTOR_AUTH_MODE=oidc for "Continue with Google" instead (see README).
 storage:
   type: local
   root: /data/runs
@@ -9,7 +11,7 @@ secrets: {type: env}
 
 configs_dir: /etc/zenspector/configs        # configs the API may start (mounted read-only)
 datasets_dir: /data/datasets
-public_url: ${ZENSPECTOR_PUBLIC_URL:-http://localhost:8080}   # the tunnel's https address when public
+public_url: ${ZENSPECTOR_PUBLIC_URL:-}     # empty: sign-in returns to the address used (localhost or the tunnel)
 session_secret: ${ZENSPECTOR_SESSION_SECRET}
 max_upload_mb: 20
 
@@ -33,12 +35,16 @@ rate_limit: {requests_per_minute: 600, failed_auth: {max: 10, window_seconds: 30
 retention: {runs_days: 90, jobs_days: 30, keep_blind_runs: true}
 
 auth:
-  mode: ${ZENSPECTOR_AUTH_MODE:-api_key}
+  mode: ${ZENSPECTOR_AUTH_MODE:-password}
+  admin:                                 # used when mode is password
+    username: ${ZENSPECTOR_ADMIN_USER:-admin}
+    password: ${ZENSPECTOR_ADMIN_PASSWORD:-}
   oidc:                                  # used when mode is oidc
     issuer: ${OIDC_ISSUER:-https://accounts.google.com}
     client_id: ${OIDC_CLIENT_ID:-}
     client_secret: ${OIDC_CLIENT_SECRET:-}
-    default_role: viewer                 # everyone who signs in can view; promote people in Project & access
+    # no default_role: a Google account gets in only if it is the admin email below or has been
+    # added (by email) in Project & access; anyone else is refused at sign-in
     user_roles: {"${ZENSPECTOR_ADMIN_EMAIL:-}": admin}
   key_policy: {require_expiry: false, max_days: 365, warn_days: 14}
   api_keys:
